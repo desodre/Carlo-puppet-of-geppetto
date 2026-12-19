@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Add opt-in Linux host MCP stdio Code Mode server (`tools/mcp_carlo.py`,
+  `tools/mcp_android.py`, `tools/mcp_sandbox.py`, `tools/mcp_guest.py`,
+  `tools/requirements-mcp.txt`, `docs/mcp-code-mode.md`; refs #10).
+  - Stdlib JSON-RPC 2.0 stdio transport (MCP `2025-11-25` with negotiation for
+    `2025-06-18`, `2025-03-26`, `2024-11-05`), exposing a single `code` tool.
+  - Fail-closed Linux sandbox per execution using `bubblewrap` (`--unshare-all`,
+    `--cap-drop ALL`, `--clearenv`, `--die-with-parent`, minimal read-only
+    runtime/QuickJS mounts) and `quickjs-ng==0.18.0.2`.
+  - Explicit per-serial authorization (`--serial`, `--allow-physical SERIAL`),
+    optional `--manifest` for lazy `ServeSession` + `ControlClient`
+    `hierarchy.dump` with physical accessibility checks and teardown on every
+    exit. Host-tested only; not executed on a real Android device.
 - Pin the AOSP API 34 `x86_64` emulator hierarchy profile (`reference_api34`)
   for `hierarchy-probe`, `hierarchy-dump`, `hierarchy-tests`, and `carlo serve`
   `hierarchy.dump`. Contracts verified against the API 34 system image's

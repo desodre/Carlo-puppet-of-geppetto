@@ -96,13 +96,36 @@ def sanitise(stderr: bytes, secrets: tuple[str, ...] = ()) -> str:
     return " ".join(text.split())[-STDERR_TAIL:]
 
 
-def read_ready(process, directory: str, timeout: float = 15) -> dict:
+def read_ready(
+    process,
+    directory: str,
+    timeout: float = 15,
+    *,
+    deadline: float | None = None,
+) -> dict:
     """Read and validate the ready line; a failure says how the agent ended."""
+    effective_timeout = timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SessionError("agent did not print its ready line in time")
+        effective_timeout = min(timeout, remaining)
     try:
-        return parse_ready(read_line(process.stdout, timeout), directory)
+        return parse_ready(read_line(process.stdout, effective_timeout), directory)
     except SessionError as error:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                code = process.poll()
+                detail = (
+                    f"agent exit code {code}" if code is not None else "agent still running"
+                )
+                raise SessionError(f"{error} ({detail})") from None
+            wait_timeout = min(5.0, remaining)
+        else:
+            wait_timeout = 5.0
         try:
-            code = process.wait(timeout=5)
+            code = process.wait(timeout=wait_timeout)
             tail = sanitise(process.stderr.read(4096) or b"")
             detail = f"agent exit code {code}; stderr: {tail or '<empty>'}"
         except subprocess.TimeoutExpired:
@@ -185,7 +208,7 @@ class ServeSession:
         self.adb, self.binary = adb, binary
         self.directory = create_directory(adb)
         self.path = f"{self.directory}/{SOCKET_NAME}"
-        self.process = self.port = self.forward_removed = None
+        self.process = self.port = self.forward_removed = self._forward_target = None
         self.closers: list = []
         # Lifecycle facts for a summary; never an identifier.
         self.evidence: dict = {}
@@ -196,14 +219,14 @@ class ServeSession:
     def socket_exists(self) -> bool:
         return self.path_test("-e")
 
-    def start(self) -> dict:
+    def start(self, *, deadline: float | None = None) -> dict:
         """Deploy, launch, validate the ready line and expose the socket once."""
         deploy(self.adb, self.binary, self.directory)
         self.process = self.adb.popen(
             ["sh", "-c", LAUNCH, "carlo-launch", self.directory, self.directory + "/carlo",
              "serve", "--session-dir", self.directory]
         )
-        ready = read_ready(self.process, self.directory)
+        ready = read_ready(self.process, self.directory, deadline=deadline)
         self.session = ready["session"]
         self.evidence["session_id_length"] = len(self.session)
         self.evidence["transport"] = ready["transport"]
@@ -218,15 +241,22 @@ class ServeSession:
             # Abstract: no permission bits to check, and no file may exist.
             require(not self.socket_exists(), "abstract transport left a socket file")
             self.evidence["socket_mode"] = None
+        self._forward_target = forward_target(ready)
         self.port = parse_forward_port(
-            self.adb.run(["forward", "tcp:0", forward_target(ready)]).stdout
+            self.adb.run(["forward", "tcp:0", self._forward_target]).stdout
         )
         return ready
 
-    def connect(self) -> socket.socket:
+    def connect(self, *, deadline: float | None = None) -> socket.socket:
         """A new connection through the forward; the caller wraps and tracks it."""
+        timeout = 10.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExposureError("TimeoutError")
+            timeout = min(timeout, remaining)
         try:
-            return socket.create_connection(("127.0.0.1", self.port), timeout=10)
+            return socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
         except OSError as error:
             raise ExposureError(type(error).__name__ + f" errno {error.errno}") from None
 
@@ -242,7 +272,28 @@ class ServeSession:
         require(self.session.encode() not in stderr, "session identifier reached stderr")
         return code, stderr
 
-    def close(self) -> None:
+    def _reconcile_forward(self) -> None:
+        """Remove a forward created for this exact serial and exclusive target if `port` was lost."""
+        listed = self.adb.run(["forward", "--list"], check=False)
+        if listed.returncode != 0:
+            self.forward_removed = False
+            return
+        matched = []
+        for line in (listed.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == self.adb.serial and parts[2] == self._forward_target:
+                matched.append(parts[1])
+        if not matched:
+            self.forward_removed = True
+            return
+        all_ok = True
+        for local_spec in matched:
+            res = self.adb.run(["forward", "--remove", local_spec], check=False)
+            if res.returncode != 0:
+                all_ok = False
+        self.forward_removed = all_ok
+
+    def close(self, *, deadline: float | None = None, grace: float = 0.0) -> None:
         for client in self.closers:
             try:
                 client.close()
@@ -254,13 +305,37 @@ class ServeSession:
                     ["forward", "--remove", f"tcp:{self.port}"], check=False
                 )
                 self.forward_removed = removed.returncode == 0
+            elif self._forward_target is not None:
+                self._reconcile_forward()
         finally:
             try:
                 if self.process is not None:
-                    if self.process.poll() is None:
-                        self.process.kill()
-                    self.process.wait(timeout=10)
-                    self.process.stdout.close()
-                    self.process.stderr.close()
+                    try:
+                        if self.process.poll() is None:
+                            if grace > 0:
+                                wait_grace = grace if deadline is None else min(grace, deadline - time.monotonic())
+                                if wait_grace > 0:
+                                    try:
+                                        self.process.wait(timeout=wait_grace)
+                                    except subprocess.TimeoutExpired:
+                                        self.process.kill()
+                                else:
+                                    self.process.kill()
+                            else:
+                                self.process.kill()
+                        wait_reap = 10.0 if deadline is None else min(10.0, deadline - time.monotonic())
+                        if wait_reap > 0:
+                            self.process.wait(timeout=wait_reap)
+                        else:
+                            self.process.poll()
+                    finally:
+                        try:
+                            self.process.stdout.close()
+                        except OSError:
+                            pass
+                        try:
+                            self.process.stderr.close()
+                        except OSError:
+                            pass
             finally:
                 cleanup(self.adb, self.directory)

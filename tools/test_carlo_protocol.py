@@ -169,5 +169,46 @@ class ProtocolTests(unittest.TestCase):
         client.close()
 
 
+    def test_before_read_called_on_every_segmented_chunk(self):
+        from carlo_protocol import CONTROL, encode, read_frame
+
+        frame_bytes = encode(CONTROL, 7, b'{"ok":true}')
+
+        class SlowChunkStream:
+            def __init__(self, data: bytes):
+                self.data = data
+                self.pos = 0
+
+            def read(self, n: int) -> bytes:
+                # Entrega 4 bytes por chamada para segmentar header (16B) e payload.
+                chunk = self.data[self.pos : self.pos + min(4, n)]
+                self.pos += len(chunk)
+                return chunk
+
+        calls = 0
+
+        def on_read():
+            nonlocal calls
+            calls += 1
+
+        frame = read_frame(SlowChunkStream(frame_bytes), before_read=on_read)
+        self.assertIsNotNone(frame)
+        # 16B header (4 reads) + 11B payload (3 reads) = 7 chamadas
+        self.assertEqual(calls, 7)
+
+        # Expira no meio do payload sem sleep.
+        limit_calls = 0
+
+        def expire_mid_payload():
+            nonlocal limit_calls
+            limit_calls += 1
+            if limit_calls == 6:
+                raise TimeoutError("deadline expired")
+
+        with self.assertRaises(TimeoutError):
+            read_frame(SlowChunkStream(frame_bytes), before_read=expire_mid_payload)
+        self.assertEqual(limit_calls, 6)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -272,6 +272,8 @@ combinações falham com diagnóstico legível, sem crash nem mudança de arquit
 
 Concluído quando: Geppetto obtém hierarquia e vídeo pelo backend escolhido, sem
 regressão no backend atual; cliente fecha sessão ao terminar ou falhar.
+Como contribuição host opt-in independente do Geppetto (#10), `tools/mcp_carlo.py`
+expõe MCP stdio Code Mode com QuickJS-NG isolado em bubblewrap ([docs/mcp-code-mode.md](docs/mcp-code-mode.md)).
 
 ### P10 — Testes, benchmarks e polimento incremental
 

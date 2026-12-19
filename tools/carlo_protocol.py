@@ -13,7 +13,8 @@ and four reserved zero bytes; the encoder bytes follow.
 import json
 import socket
 import struct
-from typing import BinaryIO, NamedTuple
+import time
+from typing import BinaryIO, Callable, NamedTuple
 
 MAGIC = b"CRLO"
 VERSION = 1
@@ -47,9 +48,15 @@ def encode(kind: int, request_id: int, payload: bytes) -> bytes:
     return HEADER.pack(MAGIC, VERSION, kind, 0, request_id, len(payload)) + payload
 
 
-def _read(stream: BinaryIO, size: int) -> bytes:
+def _read(
+    stream: BinaryIO,
+    size: int,
+    before_read: Callable[[], None] | None = None,
+) -> bytes:
     chunks, received = [], 0
     while received < size:
+        if before_read is not None:
+            before_read()
         chunk = stream.read(size - received)
         if not chunk:
             break
@@ -58,16 +65,23 @@ def _read(stream: BinaryIO, size: int) -> bytes:
     return b"".join(chunks)
 
 
-def _body(stream: BinaryIO, size: int) -> bytes:
-    data = _read(stream, size)
+def _body(
+    stream: BinaryIO,
+    size: int,
+    before_read: Callable[[], None] | None = None,
+) -> bytes:
+    data = _read(stream, size, before_read=before_read)
     if len(data) < size:
         raise ProtocolError("truncated_frame", f"stream ended after {len(data)} of {size} bytes")
     return data
 
 
-def read_frame(stream: BinaryIO) -> Frame | None:
+def read_frame(
+    stream: BinaryIO,
+    before_read: Callable[[], None] | None = None,
+) -> Frame | None:
     """Read one frame from a blocking stream; None on EOF at a frame boundary."""
-    header = _read(stream, HEADER.size)
+    header = _read(stream, HEADER.size, before_read=before_read)
     if not header:
         return None
     if len(header) < HEADER.size:
@@ -84,7 +98,7 @@ def read_frame(stream: BinaryIO) -> Frame | None:
     limit = LIMITS.get(kind, BULK_LIMIT)
     if length > limit:
         raise ProtocolError("frame_too_large", f"{length} bytes, limit is {limit}")
-    payload = _body(stream, length)
+    payload = _body(stream, length, before_read=before_read)
     if kind not in LIMITS:
         raise ProtocolError(
             "unknown_kind", f"kind {kind}", recoverable=True, request_id=request_id
@@ -181,22 +195,54 @@ class VideoChannel:
 class ControlClient:
     """Blocking request/response client for the control channel of `carlo serve`.
 
-    Every wait is bounded by the socket timeout. Request IDs are assigned here and
-    the echoed ID of each response is checked.
+    Every wait is bounded by the socket timeout (or an optional monotonic
+    absolute `deadline`). Request IDs are assigned here and the echoed ID of
+    each response is checked.
     """
 
-    def __init__(self, connection: socket.socket, timeout: float = 10):
-        connection.settimeout(timeout)
-        self.connection, self.reader, self.next_id = connection, connection.makefile("rb"), 1
+    def __init__(
+        self,
+        connection: socket.socket,
+        timeout: float = 10,
+        *,
+        deadline: float | None = None,
+    ):
+        self.connection = connection
+        self.timeout = timeout
+        self._deadline = deadline
+        self.next_id = 1
+        if deadline is not None:
+            self._apply_deadline()
+            self.reader = connection.makefile("rb", buffering=0)
+        else:
+            connection.settimeout(timeout)
+            self.reader = connection.makefile("rb")
+
+    def set_deadline(self, deadline: float | None) -> None:
+        self._deadline = deadline
+        if deadline is not None:
+            self._apply_deadline()
+        else:
+            self.connection.settimeout(self.timeout)
+
+    def _apply_deadline(self) -> None:
+        if self._deadline is None:
+            return
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("control client deadline expired")
+        self.connection.settimeout(min(self.timeout, remaining))
 
     def send(self, data: bytes) -> None:
         """Write raw bytes, for frames the codec itself refuses to build."""
+        self._apply_deadline()
         self.connection.sendall(data)
 
     def receive(self) -> tuple[int, dict] | None:
         """One control response as (request ID, JSON object); None once the agent closed."""
+        before = self._apply_deadline if self._deadline is not None else None
         try:
-            frame = read_frame(self.reader)
+            frame = read_frame(self.reader, before_read=before)
         except ConnectionResetError:
             return None
         if frame is None:
@@ -228,8 +274,9 @@ class ControlClient:
         """
         request_id, self.next_id = self.next_id, self.next_id + 1
         self.send(encode(CONTROL, request_id, json.dumps({"command": "hierarchy.dump"}).encode()))
+        before = self._apply_deadline if self._deadline is not None else None
         try:
-            frame = read_frame(self.reader)
+            frame = read_frame(self.reader, before_read=before)
         except ConnectionResetError:
             frame = None
         if frame is None:
