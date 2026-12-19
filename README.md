@@ -314,6 +314,15 @@ diretório de sessão ou socket recusado), 74 I/O/JSON ou sessão `serve` encerr
 com falha (handshake, framing, prazo, par recusado ou sinal).
 Timeout do helper retorna 124. Detalhes em [CONTRIBUTING.md](CONTRIBUTING.md).
 
+### MCP Code Mode (host Linux, opt-in)
+
+`tools/mcp_carlo.py` oferece um servidor MCP stdio (JSON-RPC 2.0, ferramenta
+única `code`) independente do Geppetto, executando JavaScript em QuickJS-NG
+isolado por `bubblewrap` (`tools/requirements-mcp.txt`). Requer `--serial`
+explícito (`--allow-physical SERIAL` por dispositivo) e `--manifest` opcional
+para `android.hierarchy(serial)`. Documentação completa em
+[docs/mcp-code-mode.md](docs/mcp-code-mode.md).
+
 ## Acompanhamento
 
 - [Board no GitHub](https://github.com/users/desodre/projects/11/views/1): acompanhamento operacional, tarefas e evidências.

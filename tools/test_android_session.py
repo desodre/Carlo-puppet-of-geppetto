@@ -186,5 +186,32 @@ class SessionTests(unittest.TestCase):
             )
 
 
+    def test_cleanup_handles_vanishing_pid_and_still_rejects_persistent_invalid_pid(self):
+        from android_session import CLEANUP
+
+        # 1. Persistent empty pid file must still exit 65.
+        d1 = Path(self.temp.name) / "carlo-empty-pid"
+        d1.mkdir()
+        (d1 / "pid").write_text("")
+        res1 = subprocess.run(["sh", "-c", CLEANUP, "carlo-cleanup", str(d1)], capture_output=True)
+        self.assertEqual(res1.returncode, 65)
+        self.assertTrue(d1.exists())
+
+        # 2. Persistent non-numeric pid file must still exit 65.
+        d2 = Path(self.temp.name) / "carlo-bad-pid"
+        d2.mkdir()
+        (d2 / "pid").write_text("not-a-pid\n")
+        res2 = subprocess.run(["sh", "-c", CLEANUP, "carlo-cleanup", str(d2)], capture_output=True)
+        self.assertEqual(res2.returncode, 65)
+        self.assertTrue(d2.exists())
+
+        # 3. No pid file (already removed by LAUNCH) removes directory cleanly.
+        d3 = Path(self.temp.name) / "carlo-no-pid"
+        d3.mkdir()
+        res3 = subprocess.run(["sh", "-c", CLEANUP, "carlo-cleanup", str(d3)], capture_output=True)
+        self.assertEqual(res3.returncode, 0)
+        self.assertFalse(d3.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

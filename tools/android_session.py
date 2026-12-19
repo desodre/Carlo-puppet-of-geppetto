@@ -51,22 +51,28 @@ exit "$result"
 """
 CLEANUP = """directory="$1"
 if test -f "$directory/pid"; then
-  pid=$(cat "$directory/pid")
-  case "$pid" in ''|*[!0-9]*) exit 65;; esac
-  actual=$(readlink "/proc/$pid/exe")
-  if test "$actual" = "$directory/carlo"; then
-    kill "$pid" 2>/dev/null || :
-    n=0
-    while test "$n" -lt 10 && test "$(readlink "/proc/$pid/exe")" = "$directory/carlo"; do
-      sleep 0.1; n=$((n + 1))
-    done
-    if test "$(readlink "/proc/$pid/exe")" = "$directory/carlo"; then
-      kill -9 "$pid" 2>/dev/null || :
+  pid=$(cat "$directory/pid" 2>/dev/null)
+  if test -z "$pid"; then
+    if test -f "$directory/pid"; then
+      exit 65
+    fi
+  else
+    case "$pid" in *[!0-9]*) exit 65;; esac
+    actual=$(readlink "/proc/$pid/exe" 2>/dev/null || :)
+    if test "$actual" = "$directory/carlo"; then
+      kill "$pid" 2>/dev/null || :
       n=0
-      while test "$n" -lt 10 && test "$(readlink "/proc/$pid/exe")" = "$directory/carlo"; do
+      while test "$n" -lt 10 && test "$(readlink "/proc/$pid/exe" 2>/dev/null || :)" = "$directory/carlo"; do
         sleep 0.1; n=$((n + 1))
       done
-      test "$(readlink "/proc/$pid/exe")" != "$directory/carlo" || exit 75
+      if test "$(readlink "/proc/$pid/exe" 2>/dev/null || :)" = "$directory/carlo"; then
+        kill -9 "$pid" 2>/dev/null || :
+        n=0
+        while test "$n" -lt 10 && test "$(readlink "/proc/$pid/exe" 2>/dev/null || :)" = "$directory/carlo"; do
+          sleep 0.1; n=$((n + 1))
+        done
+        test "$(readlink "/proc/$pid/exe" 2>/dev/null || :)" != "$directory/carlo" || exit 75
+      fi
     fi
   fi
 fi
